@@ -1124,6 +1124,135 @@ mod tests {
         assert!(whole.is_some_and(|c| has(&e, "len0", c.id) && has(&e, "conformed_len", c.id)));
     }
 
+    /// Copy `id`, conformed, to 100 000 on `t` the way `how` says, and return the copy.
+    fn copy_conformed(e: &mut Engine, t: TrackId, id: ClipId, how: &str) -> ClipId {
+        if how == "move_clips copy" {
+            e.execute("edit.move_clips", &json!({"clips": [id.0], "by": 100_000, "copy": true})).unwrap();
+        } else {
+            let cut = if how == "cut and paste" { "edit.cut" } else { "edit.copy" };
+            e.execute(cut, &json!({"tracks": [t.0], "start": 0, "end": 24_000})).unwrap();
+            e.execute("edit.paste", &json!({"tracks": [t.0], "at": 100_000})).unwrap();
+        }
+        e.session().track(t).unwrap().clips().iter().find(|c| c.start == 100_000).map(|c| c.id).unwrap()
+    }
+
+    /// A copy of a conformed clip, or a clip cut and pasted, follows the next tempo change as the clip does, as a
+    /// duplicate does.
+    #[test]
+    fn a_copied_or_pasted_conformed_clip_keeps_its_source_tempo() {
+        let mut wrong = Vec::new();
+        for how in ["move_clips copy", "copy and paste", "cut and paste"] {
+            let (mut e, t, id) = steady(48_000);
+            // Recorded at 60 BPM, conformed to the session's 120: it plays twice as fast.
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 60.0})).unwrap();
+            let was = e.session().find_clip(id).unwrap().1.length;
+            let copy = copy_conformed(&mut e, t, id, how);
+            e.execute("event.tempo", &json!({"bpm": 240.0})).unwrap();
+            let len = |e: &Engine, c: ClipId| e.session().find_clip(c).map(|(_, c)| c.length);
+            let conform = |e: &mut Engine, c: ClipId| e.execute("clip.conform_to_tempo", &json!({"clip": c.0})).unwrap();
+            conform(&mut e, copy);
+            let followed = match len(&e, id) {
+                Some(_) => {
+                    conform(&mut e, id);
+                    len(&e, copy) == len(&e, id)
+                }
+                // Cut, the clip is gone: what was pasted plays faster than it did.
+                None => len(&e, copy).is_some_and(|l| l < was),
+            };
+            if !followed {
+                wrong.push(format!("{how}: copy {:?} samples, clip {:?}, {was} before", len(&e, copy), len(&e, id)));
+            }
+        }
+        assert!(wrong.is_empty(), "after conforming at 240 BPM a copy should follow the tempo as its clip: {wrong:?}");
+    }
+
+    /// Every other command that copies a conformed clip (looping it, copying it to a playlist, promoting it from one,
+    /// splitting its track into mono ones) makes a copy that follows the next tempo change as the clip does.
+    #[test]
+    fn other_copies_of_a_conformed_clip_follow_a_tempo_change() {
+        let mut wrong = Vec::new();
+        for cmd in [
+            "clip.loop",
+            "edit.copy_to_new_playlist",
+            "edit.copy_to_duplicate_playlist",
+            "edit.move_to_new_playlist",
+            "track.playlist_duplicate",
+            "track.playlist_promote",
+            "track.split_into_mono",
+        ] {
+            let (mut e, t, id) = steady(48_000);
+            if cmd == "track.split_into_mono" {
+                let s = e.session_mut();
+                let clip = s.track(t).unwrap().clips()[0].clone();
+                s.tracks.retain(|tr| tr.id != t);
+                let stereo = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+                crate::edit::place_clip(s, stereo, clip);
+            }
+            let t = e.session().find_clip(id).unwrap().0;
+            // Recorded at 60 BPM, conformed to the session's 120: it plays twice as fast.
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 60.0})).unwrap();
+            if cmd == "track.playlist_promote" {
+                // The clip is on playlist 0 and an empty one is active.
+                e.execute("track.playlist_new", &json!({"track": t.0})).unwrap();
+            }
+            let p = json!({"clips": [id.0], "count": 2, "tracks": [t.0], "track": t.0, "playlist": 0, "start": 0, "end": 24_000});
+            let clips = |e: &Engine| {
+                let mut all = Vec::new();
+                for tr in &e.session().tracks {
+                    for (i, pl) in tr.playlists.iter().enumerate() {
+                        all.extend(pl.clips.iter().map(|c| (tr.id, i, c.clone())));
+                    }
+                }
+                all
+            };
+            let before: HashSet<ClipId> = clips(&e).iter().map(|(_, _, c)| c.id).collect();
+            e.execute(cmd, &p).unwrap();
+            let copies: Vec<_> = clips(&e).into_iter().filter(|(_, _, c)| !before.contains(&c.id)).collect();
+            if copies.is_empty() {
+                wrong.push(format!("{cmd}: no copy"));
+            }
+            e.execute("event.tempo", &json!({"bpm": 240.0})).unwrap();
+            for (track, playlist, copy) in copies {
+                e.session_mut().track_mut(track).unwrap().active_playlist = playlist;
+                e.execute("clip.conform_to_tempo", &json!({"clip": copy.id.0})).unwrap();
+                let now = e.session().find_clip(copy.id).unwrap().1.length;
+                if now >= copy.length {
+                    wrong.push(format!("{cmd}: copy {} samples at 240 BPM, {} at 120", now, copy.length));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "a copy of a clip recorded at 60 BPM should get shorter at 240 BPM: {wrong:?}");
+    }
+
+    /// A warped clip's tempo is in its warp, so a copy of it gets no conform record to stretch it by a second time.
+    #[test]
+    fn a_copy_of_a_warped_clip_gets_no_source_tempo() {
+        for how in ["move_clips copy", "copy and paste"] {
+            let (mut e, t, id) = steady(48_000);
+            e.session_mut().track_mut(t).unwrap().elastic = Some("polyphonic".into());
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 60.0})).unwrap();
+            e.execute("clip.elastic_properties", &json!({"clip": id.0, "ratio": 0.5})).unwrap();
+            let copy = copy_conformed(&mut e, t, id, how);
+            assert!(!e.session().edit.values.contains_key(&format!("clip.bpm.{}", copy.0)), "{how}");
+        }
+    }
+
+    /// Undo takes the copy's source tempo away with the copy, and Redo brings it back.
+    #[test]
+    fn undoing_a_copy_of_a_conformed_clip_takes_its_source_tempo_along() {
+        for how in ["move_clips copy", "copy and paste"] {
+            let (mut e, t, id) = steady(48_000);
+            e.execute("clip.conform_to_tempo", &json!({"clip": id.0, "source_bpm": 60.0})).unwrap();
+            let copy = copy_conformed(&mut e, t, id, how);
+            let bpm = |e: &Engine, c: ClipId| e.session().edit.values.get(&format!("clip.bpm.{}", c.0)).copied();
+            assert_eq!(bpm(&e, copy), bpm(&e, id), "{how}");
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!((bpm(&e, copy), bpm(&e, id)), (None, Some(60.0)), "{how}");
+            e.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(bpm(&e, copy), Some(60.0), "{how}");
+        }
+    }
+
     #[test]
     fn strip_silence_leaves_no_tempo_of_pieces_it_removed() {
         let mut s = Session::default();

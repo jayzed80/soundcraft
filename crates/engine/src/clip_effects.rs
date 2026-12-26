@@ -74,16 +74,20 @@ pub(crate) fn forget_gone(before: &Session, s: &mut Arc<Session>) {
     edit.flags.retain(|key| owner(key).is_none_or(|clip| !gone.contains(&clip)));
 }
 
-/// The id for a copy of `clip`, which gets the same Clip Effects.
+/// The id for a copy of `clip`, which gets the same Clip Effects and source tempo.
 pub(crate) fn id_for_copy(s: &mut Session, clip: ClipId) -> ClipId {
     let copy = s.new_clip_id();
     share(s, [(clip, copy)]);
     copy
 }
 
-/// Gives each new clip, the second of a pair, the Clip Effects of the clip it was made from, the first.
+/// Gives each new clip, the second of a pair, the Clip Effects of the clip it was made from, the first, and the tempo
+/// Conform to Tempo recorded for that one (see [`crate::edit::source_tempo`]), so it follows tempo changes as it does.
 pub(crate) fn share(s: &mut Session, pairs: impl IntoIterator<Item = (ClipId, ClipId)>) {
     for (clip, new) in pairs {
         ClipEffects::of(s, clip).give(s, new);
+        if let Some(bpm) = crate::edit::source_tempo(s, clip) {
+            s.edit.values.insert(format!("clip.bpm.{}", new.0), bpm);
+        }
     }
 }

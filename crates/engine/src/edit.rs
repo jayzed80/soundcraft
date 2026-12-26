@@ -705,22 +705,17 @@ fn split_at(s: &mut Session, track: TrackId, at: Samples, auto_name: impl Fn(&Cl
     s.auto_names = schemes;
     s.midi_originals = performances;
     let count = pieces.len();
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     count
 }
 
-/// Gives each new piece, the second of a pair, the tempo that Conform to Tempo recorded for the clip it was cut from.
-/// Not for a warped clip: its audio was rendered at another speed, and only the clip itself can go back to the original.
-fn share_tempo(s: &mut Session, pieces: &[(ClipId, ClipId)]) {
-    for (clip, piece) in pieces {
-        if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
-            continue;
-        }
-        if let Some(bpm) = s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied() {
-            s.edit.values.insert(format!("clip.bpm.{}", piece.0), bpm);
-        }
+/// The tempo Conform to Tempo recorded for `clip`, which a piece or a copy of it takes along. None for a warped clip:
+/// its audio was rendered at another speed, and only the clip itself can go back to the original.
+pub(crate) fn source_tempo(s: &Session, clip: ClipId) -> Option<f64> {
+    if s.edit.values.contains_key(&format!("elastic.{}.src", clip.0)) {
+        return None;
     }
+    s.edit.values.get(&format!("clip.bpm.{}", clip.0)).copied()
 }
 
 /// Split every audio clip on a track's active playlist at each of `points`, except time- or
@@ -783,7 +778,6 @@ fn split_at_points(s: &mut Session, track: TrackId, points: &[Samples], skip: im
     pl.clips = out;
     pl.sort();
     s.midi_originals = performances;
-    share_tempo(s, &pieces);
     crate::clip_effects::share(s, pieces);
     n_split
 }

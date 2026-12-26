@@ -247,6 +247,8 @@ pub struct Clipboard {
     pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     /// The Clip Effects of the copied clips that have any, as they were at the copy.
     pub effects: std::collections::BTreeMap<soundcraft_model::ClipId, ClipEffects>,
+    /// The source tempo Conform to Tempo recorded for the copied clips that have one, as at the copy.
+    pub tempos: std::collections::BTreeMap<soundcraft_model::ClipId, f64>,
     /// Where the copied MIDI clips were in musical time, from the start of the copied range: a paste where the tempo is
     /// another one fits them to it.
     pub midi_places: std::collections::BTreeMap<soundcraft_model::ClipId, edit::TickSpan>,
@@ -368,6 +370,9 @@ impl Clipboard {
             if effects != ClipEffects::default() {
                 self.effects.insert(clip.id, effects);
             }
+            if let Some(bpm) = edit::source_tempo(session, clip.id) {
+                self.tempos.insert(clip.id, bpm);
+            }
             if matches!(clip.content, soundcraft_model::ClipContent::Midi { .. }) {
                 let start = range_start.saturating_add(clip.start);
                 let end = start.saturating_add(clip.length);
@@ -379,11 +384,14 @@ impl Clipboard {
         self.tracks.push(clips);
     }
 
-    /// Give each clip of `s` pasted from one of `copied` the Clip Effects that one was copied with.
+    /// Give each clip of `s` pasted from one of `copied` the Clip Effects and source tempo that one was copied with.
     pub(crate) fn give_effects(&self, s: &mut Session, copied: &[Clip], pasted: &[soundcraft_model::ClipId]) {
         for (clip, new) in copied.iter().zip(pasted) {
             if let Some(effects) = self.effects.get(&clip.id) {
                 effects.give(s, *new);
+            }
+            if let Some(bpm) = self.tempos.get(&clip.id) {
+                s.edit.values.insert(format!("clip.bpm.{}", new.0), *bpm);
             }
         }
     }
